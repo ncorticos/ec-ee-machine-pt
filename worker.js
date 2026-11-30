@@ -37,6 +37,8 @@
 //     appears; "Download CSV" downloads every attempt stored in quiz-results.
 //  9. LAB groups and their members (first name and surname) are in the page itself
 //     (LAB_GROUPS in index.html); nothing to set up here.
+// 10b. Attempts: two per student and lecture (tries/ in quiz-results); the second replaces the
+//     first, which goes to trash/. Delete tries/<num>-<lecture>.json to give one more attempt.
 // 10. LAB submissions (5 per lab group, PDF up to 10 MB or a link) and the teacher's
 //     0–20 points per group for the 5 submissions and the Presentation: nothing to set up.
 //     Files go to lab/files/, the list and the open/closed state to lab/index.json in
@@ -221,7 +223,7 @@ async function roster(env) {
   const r = await fetch(`${GH}/repos/${env.REPO}/contents/roster/roster.json`, { headers: ghHeaders(env, "application/vnd.github.raw+json") });
   if (!r.ok) throw new Error("roster " + r.status);
   const j = await r.json();
-  ROSTER = (j.students || []).map(x => ({ num: String(x.num), name: String(x.name), key: fold(x.name) }));
+  ROSTER = (j.students || []).map(x => ({ num: String(x.num), name: String(x.name), key: fold(x.name), course: x.course === "interiors" ? "interiors" : "architecture" }));
   ROSTER_AT = Date.now();
   return ROSTER;
 }
@@ -233,7 +235,7 @@ async function who(b, env) {
   const hit = /^\d+$/.test(q)
     ? list.filter(x => x.num.startsWith(q))
     : list.filter(x => { const nw = x.key.split(" "); return words.every(w => nw.some(n => n.startsWith(w))); });
-  return json({ ok: true, list: hit.slice(0, 8).map(x => ({ num: x.num, name: x.name })) });
+  return json({ ok: true, list: hit.slice(0, 8).map(x => ({ num: x.num, name: x.name, course: x.course })) });
 }
 
 async function handle(req, env) {
@@ -253,6 +255,7 @@ async function handle(req, env) {
   }
   if (b && b.action === "translate") return translate(b, env);
   if (b && b.action === "who") return who(b, env);
+  if (b && b.action === "tries") return tries(b, env);
   if (b && b.action === "results") return classResults(b, env);
   if (b && b.action === "labstatus") return labStatus(b, env);
   if (b && (b.action === "labopen" || b.action === "labfile" || b.action === "labpoints")) {
@@ -277,10 +280,12 @@ async function handle(req, env) {
   // The teacher may test with the TEACHER_CODE instead.
   let num = String(b.num || "").replace(/\D/g, "");
   const teacher = env.TEACHER_CODE && b.tcode === env.TEACHER_CODE;
+  let st = null;
   if (!teacher) {
-    const st = (await roster(env)).find(x => x.num === num);
+    st = (await roster(env)).find(x => x.num === num);
     if (!st) return json({ ok: false, error: "enrolled" }, 403);
     name = st.name;
+    if (b.uni === "lisbon") klass = st.course; // Lisbon: the course comes from the class list, not from the page
   } else if (!num) num = "teacher";
   if (
     typeof id !== "string" || !ID_RE.test(id) ||
@@ -305,6 +310,17 @@ async function handle(req, env) {
     uni: b.uni === "lisbon" || b.uni === "warsaw" ? b.uni : "",
   };
   if (!env.GITHUB_TOKEN || !env.REPO.includes("/")) return json({ ok: false, error: "setup" }, 500);
+  // Two attempts per student and lecture: the second replaces the first (moved to trash/).
+  const lk = String(b.lk || "");
+  let tr = null, old = [];
+  if (!teacher && LK_RE.test(lk)) {
+    try { tr = await triesGet(env, num, lk); } catch { tr = null; }
+    if (tr && !tr.ids.includes(id)) {
+      if (tr.ids.length >= MAX_TRIES) return json({ ok: false, error: "tries", used: tr.ids.length, max: MAX_TRIES }, 403);
+      old = tr.ids.slice();
+    }
+    if (tr) record.try = (tr.ids.includes(id) ? tr.ids.indexOf(id) : tr.ids.length) + 1;
+  }
   const path = `results/${id}.json`;
   const headers = {
     Authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -330,7 +346,11 @@ async function handle(req, env) {
   });
   // GitHub's status tells the teacher what to fix: 401 token, 403 permission, 404 repo name/access
   if (!put.ok) return json({ ok: false, error: "github", detail: String(put.status) }, 502);
-  return json({ ok: true, id });
+  if (tr && !tr.ids.includes(id)) {
+    await triesPut(env, num, lk, tr.ids.concat(id), tr.sha).catch(() => {});
+    for (const o of old) await moveResult({ id: o }, env, "results", "trash").catch(() => {}); // replaced attempt
+  }
+  return json({ ok: true, id, try: record.try });
 }
 
 // Teacher: delete one attempt file permanently (results/ or trash/). Gated by TEACHER_CODE above.
@@ -361,6 +381,34 @@ async function delResult(b, env, dir){
 }
 
 // Teacher: move an attempt between results/ and trash/ (PUT to the new path, then DELETE the old one).
+// Attempts per student and lecture: tries/<num>-<lecture>.json = {"ids":[...]}.
+// A student has MAX_TRIES attempts per lecture; a new attempt replaces the previous one,
+// which is moved to trash/ (recoverable). To give a student one more attempt, delete their tries file.
+const MAX_TRIES = 2;
+const LK_RE = /^(aula\d{1,2}|exam)$/;
+async function triesGet(env, num, lk) {
+  const r = await fetch(`${GH}/repos/${env.REPO}/contents/tries/${num}-${lk}.json`, { headers: ghHeaders(env) });
+  if (r.status === 404) return { ids: [] };
+  if (!r.ok) throw new Error("tries " + r.status);
+  const j = await r.json();
+  let d = {}; try { d = JSON.parse(b64decode(j.content)); } catch {}
+  return { ids: Array.isArray(d.ids) ? d.ids.filter(x => ID_RE.test(String(x))) : [], sha: j.sha };
+}
+async function triesPut(env, num, lk, ids, sha) {
+  const r = await fetch(`${GH}/repos/${env.REPO}/contents/tries/${num}-${lk}.json`, {
+    method: "PUT", headers: ghHeaders(env),
+    body: JSON.stringify({ message: `tries ${num} ${lk} ${ids.length}`, content: b64encode(JSON.stringify({ ids }, null, 2)), ...(sha ? { sha } : {}) }),
+  });
+  return r.ok;
+}
+// Student page: how many attempts of this lecture are used (asked before Proceed).
+async function tries(b, env) {
+  const num = String(b.num || "").replace(/\D/g, ""), lk = String(b.lk || "");
+  if (!num || !LK_RE.test(lk)) return json({ ok: false, error: "shape" }, 400);
+  if (!(await roster(env)).some(x => x.num === num)) return json({ ok: false, error: "enrolled" }, 403);
+  const t = await triesGet(env, num, lk);
+  return json({ ok: true, used: t.ids.length, max: MAX_TRIES });
+}
 async function moveResult(b, env, from, to){
   const id = String(b.id || "");
   if (!ID_RE.test(id)) return json({ ok: false, error: "shape" }, 400);
