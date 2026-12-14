@@ -257,6 +257,7 @@ async function handle(req, env) {
   if (b && b.action === "who") return who(b, env);
   if (b && b.action === "tries") return tries(b, env);
   if (b && b.action === "results") return classResults(b, env);
+  if (b && b.action === "grade") return grade(b, env);
   if (b && b.action === "labstatus") return labStatus(b, env);
   if (b && (b.action === "labopen" || b.action === "labfile" || b.action === "labpoints")) {
     if (!env.TEACHER_CODE) return json({ ok: false, error: "code", detail: "TEACHER_CODE not set" }, 403);
@@ -659,4 +660,34 @@ async function labFile(b, env) {
   const r = await fetch(`${GH}/repos/${env.REPO}/contents/lab/files/${slot.key}.pdf`, { headers: ghHeaders(env, "application/vnd.github.raw+json") });
   if (!r.ok) return json({ ok: false, error: r.status === 404 ? "no file" : "github", detail: String(r.status) }, r.status === 404 ? 404 : 502);
   return new Response(r.body, { status: 200, headers: { ...CORS, "Content-Type": "application/pdf" } });
+}
+
+/* ---------- final grades (private repo grades/grades.json) ---------- */
+// {"scale":"0-20","students":[{"num":"…","name":"…","theory":…,"practical":…,"final"?:…}]}
+// A student sees only their own row, and only when the name AND the student number match.
+// Final = 50% theory + 50% practical, unless the sheet gives "final".
+let GRADES = null, GRADES_AT = 0;
+async function gradesFile(env) {
+  if (GRADES && Date.now() - GRADES_AT < 2 * 60 * 1000) return GRADES;
+  const r = await fetch(`${GH}/repos/${env.REPO}/contents/grades/grades.json`, { headers: ghHeaders(env, "application/vnd.github.raw+json") });
+  if (r.status === 404) { GRADES = { none: true }; GRADES_AT = Date.now(); return GRADES; }
+  if (!r.ok) throw new Error("grades " + r.status);
+  GRADES = await r.json(); GRADES_AT = Date.now();
+  return GRADES;
+}
+const gNum = v => (v === null || v === undefined || v === "" || !Number.isFinite(Number(String(v).replace(",", ".")))) ? null : Number(String(v).replace(",", "."));
+async function grade(b, env) {
+  const num = String(b.num || "").replace(/\D/g, "").slice(0, 20);
+  const words = fold(b.name).replace(/[^a-z\s'-]/g, " ").split(" ").filter(Boolean);
+  if (!num || words.length < 2) return json({ ok: false, error: "shape" }, 400);
+  if (!env.GITHUB_TOKEN || !String(env.REPO).includes("/")) return json({ ok: false, error: "setup" }, 500);
+  const g = await gradesFile(env);
+  if (g.none || !Array.isArray(g.students) || !g.students.length) return json({ ok: false, error: "none" });
+  // every typed word must be a whole word of the official name, and the number must be exact
+  const s = g.students.find(x => String(x.num).replace(/\D/g, "") === num &&
+    words.every(w => fold(x.name).split(" ").includes(w)));
+  if (!s) return json({ ok: false, error: "nomatch" });
+  const T = gNum(s.theory), P = gNum(s.practical), F = gNum(s.final);
+  const final = F !== null ? F : (T !== null && P !== null ? Math.round((T + P) / 2 * 100) / 100 : null);
+  return json({ ok: true, num, name: String(s.name), theory: T, practical: P, final, scale: String(g.scale || "0-20") });
 }
