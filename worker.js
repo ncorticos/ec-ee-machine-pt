@@ -217,7 +217,9 @@ export default {
 // Students confirm who they are with their name and student number. The list stays in the private
 // results repository; the page only gets the few entries that match what a student has typed.
 let ROSTER = null, ROSTER_AT = 0;
-const fold = s => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+// Letters that NFD does not split into base + accent (ß ø ł đ æ œ ð ı) are mapped by hand, so "Rößling" matches "Rossling".
+const FOLD_MAP = { "ß": "ss", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "æ": "ae", "œ": "oe", "ı": "i", "þ": "th" };
+const fold = s => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[ßøłđðæœıþ]/g, c => FOLD_MAP[c]).replace(/\s+/g, " ").trim();
 async function roster(env) {
   if (ROSTER && Date.now() - ROSTER_AT < 5 * 60 * 1000) return ROSTER;
   const r = await fetch(`${GH}/repos/${env.REPO}/contents/roster/roster.json`, { headers: ghHeaders(env, "application/vnd.github.raw+json") });
