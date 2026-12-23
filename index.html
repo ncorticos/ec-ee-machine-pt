@@ -1547,7 +1547,7 @@ function downloadCSV(rows, fname, withClass){
 }
 /* My final grade: the Worker returns one student's row only when name and number both match. */
 const SCALE_MAX = {"0-20":20,"2-5":5};
-function fmtGrade(v, scale){ if(v===null||v===undefined) return null; return scale==="0-20" ? (Math.round(v*10)/10).toFixed(1).replace(/\.0$/,"") : (Math.round(v*100)/100).toFixed(2).replace(/0$/,"").replace(/\.0$/,""); }
+function fmtGrade(v, scale){ if(v===null||v===undefined) return null; return scale==="0-20" ? String(Math.round(v*100)/100) : (Math.round(v*100)/100).toFixed(2).replace(/0$/,"").replace(/\.0$/,""); }
 function gradeBind(){
   const go=$("#g-go"); if(!go) return;
   const nmI=$("#g-name"), nuI=$("#g-num"), msg=$("#g-msg"), out=$("#g-out");
